@@ -2,6 +2,7 @@
 # Build a BG02 custom firmware from a patched JieLi SDK tree and package it as an app-only UFW.
 #
 #   tools/build.sh SDK_REPO EC_REPO OUT_DIR
+#   EXAMPLE=colortest tools/build.sh ...   build one of examples/ instead of the sample app
 #
 #   SDK_REPO  JieLi e_badge_707_sdk_200 checkout with bg02_byof + this repo's patch applied
 #   EC_REPO   Electronic Cats jieli-ble-badge-research checkout (UFW repack / chipkey / area table tools)
@@ -11,12 +12,22 @@
 # The OEM area table fixes the code area, so app.bin must be exactly 0xF2180 bytes: if the
 # geometry check fails, bg02_pad[] in bg02_bridge.inc is resized and the build runs once more.
 set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
 SDK=$(cd "${1:?SDK_REPO}" && pwd); EC=$(cd "${2:?EC_REPO}" && pwd); OUT=${3:?OUT_DIR}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 DOCKER=${DOCKER:-docker}
 CHIPKEY=${CHIPKEY:-0xB165}
 INC=$SDK/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc
 TARGET_LEN=$((0xF2180))
+
+EX=$SDK/SDK/apps/common/ui/lvgl_v8/bg02_example.inc
+if [ -n "${EXAMPLE:-}" ]; then
+    SRC=$HERE/../examples/$EXAMPLE.inc
+    [ -f "$SRC" ] || { echo "no such example: $EXAMPLE"; ls "$HERE/../examples" | sed -n 's/\.inc$//p'; exit 1; }
+    { echo '#define BG02_HAVE_EXAMPLE 1'; cat "$SRC"; } > "$EX"
+else
+    echo '#define BG02_HAVE_EXAMPLE 0' > "$EX"
+fi
 
 build() {
 $DOCKER run --rm --platform linux/amd64 --ulimit nofile=65536:65536 \

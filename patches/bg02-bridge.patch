@@ -72,10 +72,10 @@ index 6e856fe..eed50a9 100644
      }
 diff --git a/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc b/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc
 new file mode 100644
-index 0000000..d6faaa0
+index 0000000..39d1174
 --- /dev/null
 +++ b/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,489 @@
 +/* BG02 bridge: boot guard (SAFE MODE) and the app.bin size pad.
 + * Included from lvgl_main.c. g_bg02_safe / g_bg02_beat live in device/key/adkey.c. */
 +#ifndef BG02_BRIDGE_INC
@@ -402,6 +402,9 @@ index 0000000..d6faaa0
 +}
 +static const lv_color_t bg02_s_cols[3] = { LV_COLOR_MAKE(0, 200, 255), LV_COLOR_MAKE(255, 160, 0), LV_COLOR_MAKE(120, 255, 80) };
 +
++/* Written by tools/build.sh: empty, or one of examples/ when built with EXAMPLE=name. */
++#include "bg02_example.inc"
++
 +static void bg02_sample_start(void)
 +{
 +    lv_obj_t *scr = lv_obj_create(NULL);
@@ -409,6 +412,11 @@ index 0000000..d6faaa0
 +    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 +    bg02_sample_active = 1;
 +    if (g_bg02_safe) { lv_scr_load(scr); return; }   /* SAFE MODE: only the banner (layer_top) */
++#if BG02_HAVE_EXAMPLE
++    example_start(scr);
++    lv_scr_load(scr);
++    return;
++#endif
 +
 +    lv_obj_t *ring = lv_obj_create(scr);          /* thin ring along the edge */
 +    lv_obj_set_size(ring, 220, 220);
@@ -468,13 +476,22 @@ index 0000000..d6faaa0
 +                                          (unsigned long)(tn / 1000), get_vbat_value(), g_bg02_key_ad,
 +                                          (unsigned long)bg02_s_n1, (unsigned long)bg02_s_n2, bg02_s_asleep,
 +                                          (unsigned long)bg02_s_fps);
-+            else if (c == 'b' && !bg02_s_asleep) { bg02_cdc_printf("bench: running (~12 s)\r\n"); bg02_bench_run(); bg02_s_t_info = 0; return; }
++            else if (c == 'b' && !bg02_s_asleep && !BG02_HAVE_EXAMPLE) { bg02_cdc_printf("bench: running (~12 s)\r\n"); bg02_bench_run(); bg02_s_t_info = 0; return; }
 +            else if (c == 'r') bg02_cdc_reset_reason();
 +            else if (c == 'i') bg02_cmd_i2c();
 +            else if (c == 'u') bg02_cmd_uart();
 +            else if (c == 'h' || c == '?') bg02_cdc_printf("BG02 sample: s = status, b = benchmark, r = last reset reason, i = I2C scan, u = UART test, h = help\r\n");
 +        }
 +    }
++#if BG02_HAVE_EXAMPLE
++    if (kv != bg02_s_last) {               /* pass button presses to the example */
++        if (kv == KEY_AD_NUM0) example_button(1);
++        if (kv == KEY_AD_NUM1) example_button(2);
++        bg02_s_last = kv;
++    }
++    example_tick(timer_get_ms());
++    return;
++#endif
 +    if (bg02_s_asleep) {   /* screen off: any button (on release) wakes it, nothing is redrawn */
 +        if (kv != NO_KEY) bg02_s_last = kv;
 +        else if (bg02_s_last != NO_KEY) {
@@ -545,9 +562,16 @@ index 0000000..d6faaa0
 +
 +/* The OEM area table (oem_DG01.bin) fixes the code area, so app.bin must be exactly 0xF2180
 + * bytes. tools/build.sh resizes this pad automatically and rebuilds once. */
-+__attribute__((used)) const u8 bg02_pad[246768] = {0x42, 0x47, 0x30, 0x32};
++__attribute__((used)) const u8 bg02_pad[246960] = {0x42, 0x47, 0x30, 0x32};
 +
 +#endif
+diff --git a/SDK/apps/common/ui/lvgl_v8/bg02_example.inc b/SDK/apps/common/ui/lvgl_v8/bg02_example.inc
+new file mode 100644
+index 0000000..becc0ff
+--- /dev/null
++++ b/SDK/apps/common/ui/lvgl_v8/bg02_example.inc
+@@ -0,0 +1 @@
++#define BG02_HAVE_EXAMPLE 0
 diff --git a/SDK/apps/common/ui/lvgl_v8/bg02_io.inc b/SDK/apps/common/ui/lvgl_v8/bg02_io.inc
 new file mode 100644
 index 0000000..26fccea

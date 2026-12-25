@@ -22,6 +22,7 @@ which is where the Bluetooth update path comes from.
 * A small sample app. It shows uptime, battery voltage and the button readings. Button 1 turns the
   screen off and on, button 2 runs a drawing benchmark. Set `BG02_SAMPLE_APP 0` to get the
   bg02_byof badge menu instead (that one needs touch).
+* Examples: a colour test, a bouncing ball and a hello screen, see [docs/examples.md](docs/examples.md).
 * LCD setup: the 40-row offset, display inversion off, rotation. The panel is a JD9853-family part,
   but the init table is still the ST7789 candidate from bg02_byof, so the gamma is wrong.
 * Both buttons working on the two board batches tested.
@@ -70,6 +71,13 @@ python E-Badge-CFW/tools/bg02_ota.py out/firmware-candidate.ufw --mac AABBCCDDEE
 
 python E-Badge-CFW/tools/bg02_serial.py status
 ```
+
+## First install and recovery with FM-1 Transporter
+
+[FM-1 Transporter](https://github.com/kurogedelic/FM-1-transporter) is an RP2040 adapter for the
+JieLi ROM USB loader. We plan to use it for the first install (it can back up the stock firmware
+first) and for recovery. Its published version does not support the BG02 (BR35) yet. Until it
+does, install over Bluetooth as above.
 
 ## Not in this repo
 
