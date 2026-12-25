@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.ufw
+*.bin
+*.uf2
+.DS_Store

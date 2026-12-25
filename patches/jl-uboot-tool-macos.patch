@@ -1,0 +1,174 @@
+diff --git a/jldevfind.py b/jldevfind.py
+index 136da1c..048cbef 100644
+--- a/jldevfind.py
++++ b/jldevfind.py
+@@ -49,6 +49,10 @@ def find_jl_devices(venfilter=None):
+                 devpaths.append(words[0])
+         '''
+ 
++    elif sys.platform == 'darwin':
++        from scsiio.darwinport import find_paths
++        devpaths += find_paths()
++
+     else:
+         raise NotImplemented('Platform %s is not supported (yet)' % sys.platform)
+ 
+@@ -75,8 +79,8 @@ def find_jl_devices(venfilter=None):
+         except SCSIException:
+             pass
+ 
+-        except PermissionError:
+-            pass
++        except PermissionError as e:
++            print('%s: %s' % (path, e))
+ 
+     return devs
+ 
+diff --git a/scsiio/__init__.py b/scsiio/__init__.py
+index 81c0043..7f6091e 100755
+--- a/scsiio/__init__.py
++++ b/scsiio/__init__.py
+@@ -6,5 +6,8 @@ if sys.platform == 'win32':
+ elif sys.platform == 'linux':
+     from scsiio.linuxport import SCSIDev
+ 
++elif sys.platform == 'darwin':
++    from scsiio.darwinport import SCSIDev
++
+ else:
+     raise ImportError("Platform '%s' is not supported (yet)" % sys.platform)
+diff --git a/scsiio/darwinport.py b/scsiio/darwinport.py
+new file mode 100644
+index 0000000..fb8b340
+--- /dev/null
++++ b/scsiio/darwinport.py
+@@ -0,0 +1,129 @@
++"""
++SCSI over USB Mass Storage Bulk-Only Transport, via libusb (pyusb), for macOS.
++
++macOS has no SG_IO; the JieLi UBOOT/UDISK device is a plain BOT mass-storage
++interface, so the CBW/CSW framing is done here directly.
++
++Device "paths" are strings "usb:BUS:ADDR" (see find_paths()).
++macOS's own mass-storage driver claims the interface; detaching it needs root
++(run with sudo) unless nothing has claimed it yet.
++"""
++from scsiio.common import *
++import struct
++
++import usb.core
++import usb.util
++
++JL_VIDS = (0x4C4A,)
++
++
++def find_paths():
++    paths = []
++    for dev in usb.core.find(find_all=True):
++        if dev.idVendor in JL_VIDS:
++            paths.append('usb:%d:%d' % (dev.bus, dev.address))
++    return paths
++
++
++class SCSIDev(SCSIDevBase):
++    """
++    SCSI device on a USB mass-storage (BOT) interface.
++    """
++
++    def open(self, path):
++        _, bus, addr = path.split(':')
++        bus, addr = int(bus), int(addr)
++        dev = usb.core.find(custom_match=lambda d: d.bus == bus and d.address == addr)
++        if dev is None:
++            raise SCSIException('USB device %s not found' % path)
++
++        cfg = dev.get_active_configuration()
++        intf = None
++        for i in cfg:
++            if i.bInterfaceClass == 0x08:      # mass storage
++                intf = i
++                break
++        if intf is None:
++            raise SCSIException('%s has no mass-storage interface' % path)
++
++        self.ifnum = intf.bInterfaceNumber
++        try:
++            if dev.is_kernel_driver_active(self.ifnum):
++                dev.detach_kernel_driver(self.ifnum)
++        except (usb.core.USBError, NotImplementedError) as e:
++            raise PermissionError('cannot detach the macOS mass-storage driver (%s): run with sudo' % e)
++
++        usb.util.claim_interface(dev, self.ifnum)
++
++        self.ep_out = usb.util.find_descriptor(intf, custom_match=lambda e:
++            usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT and
++            usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK)
++        self.ep_in = usb.util.find_descriptor(intf, custom_match=lambda e:
++            usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN and
++            usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK)
++        if self.ep_out is None or self.ep_in is None:
++            raise SCSIException('%s: bulk endpoints not found' % path)
++
++        self.dev = dev
++        self.tag = 1
++        self.timeout = 5000
++        self.is_open = True
++
++    def close(self):
++        if self.is_open:
++            try:
++                usb.util.release_interface(self.dev, self.ifnum)
++            except usb.core.USBError:
++                pass
++            usb.util.dispose_resources(self.dev)
++            self.dev = None
++            self.is_open = False
++
++    def _read_csw(self):
++        try:
++            csw = bytes(self.ep_in.read(13, self.timeout))
++        except usb.core.USBError:
++            # stalled after a short/failed data phase: clear and retry once
++            self.dev.clear_halt(self.ep_in.bEndpointAddress)
++            csw = bytes(self.ep_in.read(13, self.timeout))
++        if len(csw) != 13 or csw[:4] != b'USBS':
++            raise SCSIException('bad CSW: %s' % csw.hex())
++        _, tag, residue, status = struct.unpack('<IIIB', csw)
++        return tag, residue, status
++
++    def execute(self, cdb, data_out, data_in, max_sense_len=32, return_sense_buffer=False):
++        if data_out and data_in:
++            raise NotImplementedError('bidirectional transfers are not supported')
++
++        length = len(data_out) if data_out else (len(data_in) if data_in else 0)
++        flags = 0x80 if data_in else 0x00
++        tag = self.tag
++        self.tag = (self.tag + 1) & 0xFFFFFFFF
++
++        cbw = struct.pack('<IIIBBB', 0x43425355, tag, length, flags, 0, len(cdb)) + bytes(cdb).ljust(16, b'\0')
++        self.ep_out.write(cbw, self.timeout)
++
++        got = 0
++        try:
++            if data_out:
++                self.ep_out.write(bytes(data_out), self.timeout)
++            elif data_in:
++                buf = bytes(self.ep_in.read(length, self.timeout))
++                got = len(buf)
++                data_in[:got] = bytearray(buf)
++        except usb.core.USBError as e:
++            ep = self.ep_out if data_out else self.ep_in
++            try:
++                self.dev.clear_halt(ep.bEndpointAddress)
++            except usb.core.USBError:
++                pass
++
++        ctag, residue, status = self._read_csw()
++        if ctag != tag:
++            raise SCSIException('CSW tag mismatch (%d != %d)' % (ctag, tag))
++        if status != 0:
++            raise SCSIException('command %02x failed, CSW status %d' % (cdb[0], status))
++
++        if return_sense_buffer:
++            return residue, b''
++        return residue

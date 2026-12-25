@@ -1,0 +1,908 @@
+diff --git a/SDK/apps/common/device/key/adkey.c b/SDK/apps/common/device/key/adkey.c
+index 6e856fe..eed50a9 100644
+--- a/SDK/apps/common/device/key/adkey.c
++++ b/SDK/apps/common/device/key/adkey.c
+@@ -40,2 +40,46 @@ struct key_driver_para adkey_scan_param = {
+ 
++/* BG02 recovery, run from the key scan (hardware-timer context, so a hung UI task cannot
++ * block it):
++ *   normal mode : hold any button 3-8 s and release -> reboot; still held at boot -> SAFE MODE
++ *                 (see bg02_bridge.inc); hold 8 s -> mask-ROM USB download (UBOOT)
++ *   safe mode   : hold 5 s -> mask-ROM USB download
++ *   liveness    : UI main loop heartbeat stale for 10 s (after boot) -> reboot; three failed
++ *                 boots in a row -> SAFE MODE */
++extern void go_mask_usb_updata(void);
++extern void cpu_reset(void);
++extern u32 timer_get_ms(void);
++volatile u8  g_bg02_safe;
++volatile u32 g_bg02_beat;
++volatile u16 g_bg02_key_ad;    /* last raw button AD (12-bit, idle ~4090) */
++volatile u8  g_bg02_key_pb7;   /* 1 = PB7 digital low */
++static void bg02_emergency_check(u8 kv)
++{
++    static u32 t_down, last_beat, t_beat;
++    u32 now = timer_get_ms();
++    if (g_bg02_beat != last_beat) {
++        last_beat = g_bg02_beat;
++        t_beat = now;
++    } else if (now > 20000 && t_beat && now - t_beat > 10000) {
++        printf("BG02: UI heartbeat stale %lu ms -> reset\n", (unsigned long)(now - t_beat));
++        cpu_reset();
++    }
++    if (kv == NO_KEY) {
++        if (t_down && !g_bg02_safe && now - t_down >= 3000) {
++            printf("BG02: button held 3-8 s and released -> reboot\n");
++            cpu_reset();
++        }
++        t_down = 0;
++        return;
++    }
++    if (!t_down) {
++        t_down = now ? now : 1;
++    } else if (!g_bg02_safe && now - t_down >= 8000) {
++        printf("BG02: button held 8 s -> mask-ROM USB download\n");
++        go_mask_usb_updata();
++    } else if (g_bg02_safe && now - t_down >= 5000) {
++        printf("BG02: button held 5 s in safe mode -> mask-ROM USB download\n");
++        go_mask_usb_updata();
++    }
++}
++
+ #if (defined TCFG_LCD_SPI_BADGE2_ENABLE && TCFG_LCD_SPI_BADGE2_ENABLE)
+@@ -71,2 +115,3 @@ u8 ad_get_key_value(void)
+         g_badge_adkey_kv = kv;
++        bg02_emergency_check(kv);
+     }
+@@ -131,7 +176,10 @@ u8 ad_get_key_value(void)
+     u8 pb7_low = ((P33_CON_GET(P3_WKUP_LEVEL0) & (1u << 1)) == 0);
++    g_bg02_key_ad = ad_data; g_bg02_key_pb7 = pb7_low;   /* BG02: raw levels for the sample screen / lot check */
+     u8 need    = pb7_low ? BADGE_ADKEY_PRESS_DEBOUNCE_FAST : BADGE_ADKEY_PRESS_DEBOUNCE;
+ 
+-    if ((ad_data > 8 && ad_data < 3600) || pb7_low) {   // AD in button range OR PB7 physically low (the AD may lag behind the WKUP edge)
++    /* BG02: AD 0..8 used to be dropped as a glitch; the 2026-12 lot's upper button reads 0 -> accept it when PB7 confirms */
++    u8 ad_ok = ad_data < 3600 && (ad_data > 8 || pb7_low);
++    if (ad_ok || pb7_low) {   // AD in button range OR PB7 physically low (the AD may lag behind the WKUP edge)
+         release_cnt = 0;
+-        if (ad_data > 8 && ad_data < 3600 && ad_data < cand_min) {
++        if (ad_ok && ad_data < cand_min) {
+             cand_min = ad_data;
+@@ -168,2 +216,3 @@ u8 ad_get_key_value(void)
+         g_badge_adkey_kv = kv;
++        bg02_emergency_check(kv);
+     }
+diff --git a/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc b/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc
+new file mode 100644
+index 0000000..d6faaa0
+--- /dev/null
++++ b/SDK/apps/common/ui/lvgl_v8/bg02_bridge.inc
+@@ -0,0 +1,472 @@
++/* BG02 bridge: boot guard (SAFE MODE) and the app.bin size pad.
++ * Included from lvgl_main.c. g_bg02_safe / g_bg02_beat live in device/key/adkey.c. */
++#ifndef BG02_BRIDGE_INC
++#define BG02_BRIDGE_INC
++
++extern volatile u8  g_bg02_safe;
++extern volatile u32 g_bg02_beat;
++#define BG02_VM_GUARD 48              /* free user cfg id (1..49) */
++struct bg02_guard { u8 magic, fails; };
++static u8 bg02_guard_cleared;
++
++static void bg02_guard_store(u8 fails)
++{
++    struct bg02_guard g = { 0x5A, fails };
++    syscfg_write(BG02_VM_GUARD, &g, sizeof(g));
++}
++
++/* Call once after the UI is up. Button held at boot, or more than 3 boots in a row that did not
++ * survive 20 s -> SAFE MODE: a red banner, nothing else is started, BLE OTA stays available.
++ * Your own code should check g_bg02_safe and stay out of the way when it is set. */
++static void bg02_boot_guard_start(void)
++{
++    extern volatile u8 g_badge_adkey_kv;
++    struct bg02_guard g = { 0, 0 };
++    if (syscfg_read(BG02_VM_GUARD, &g, sizeof(g)) != sizeof(g) || g.magic != 0x5A) g.fails = 0;
++    u8 fails = g.fails < 250 ? g.fails + 1 : g.fails;
++    bg02_guard_store(fails);
++    int held = 0;
++    for (int i = 0; i < 30; i++) { if (g_badge_adkey_kv != NO_KEY) held++; os_time_dly(1); }
++    if (held >= 20 || fails > 3) {
++        g_bg02_safe = 1;
++        printf("BG02: SAFE MODE (button=%d, boot fails=%u): BLE OTA ready\n", held, fails - 1);
++        lv_obj_t *l = lv_label_create(lv_layer_top());
++        lv_label_set_text(l, "SAFE MODE\nBLE OTA ready\n\nhold 5 s: USB");
++        lv_obj_set_style_text_color(l, lv_color_make(255, 80, 80), 0);
++        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
++        lv_obj_set_style_bg_color(l, lv_color_black(), 0);
++        lv_obj_set_style_bg_opa(l, LV_OPA_COVER, 0);
++        lv_obj_center(l);
++    } else {
++        printf("BG02: boot #%u since last good boot\n", fails);
++    }
++}
++
++/* Call from the main loop: 20 s alive = good boot, clear the counter once. */
++static void bg02_boot_guard_poll(void)
++{
++    g_bg02_beat++;
++    if (!bg02_guard_cleared && timer_get_ms() > 20000) {
++        bg02_guard_cleared = 1;
++        bg02_guard_store(0);
++        printf("BG02: boot OK, fail counter cleared\n");
++    }
++}
++
++/* ---- Minimal sample app ------------------------------------------------------------------
++ * BG02_SAMPLE_APP 1: boot into a small LVGL screen instead of the badge menu (the menu needs
++ * touch, which does not work yet). Shows uptime, battery voltage and the two buttons, with a
++ * spinning ring so you can see the UI is alive. Replace it with your own code.
++ * BG02_SAMPLE_APP 0: keep the bg02_byof badge menu. */
++#ifndef BG02_SAMPLE_APP
++#define BG02_SAMPLE_APP 1
++#endif
++
++
++/* ---- USB CDC serial (BG02_USB_CDC in sdk_config.h) ------------------------------------------
++ * With a USB cable on the D+/D- pads the badge shows up as a serial port on the host
++ * (macOS: /dev/cu.usbmodem*), while the app keeps running. bg02_cdc_printf() writes a line
++ * (dropped when no terminal has the port open). Commands from the host, one character:
++ *   s = status line, b = run the drawing benchmark, r = last reset reason, h = help */
++#include <stdarg.h>
++#include "usb_common_def.h"
++#if BG02_USB_CDC
++/* task_pc.c references the config tool's CDC hook even when the tool is not built; it is only
++ * called for MSG_FROM_CDC_DATA, which nothing posts without the tool. */
++__attribute__((weak, used)) void cfg_tool_data_from_cdc(u8 *buf, u32 rlen) { (void)buf; (void)rlen; }
++#endif
++#if defined(TCFG_USB_SLAVE_CDC_ENABLE) && TCFG_USB_SLAVE_CDC_ENABLE
++extern u32 cdc_write_data(const u8 usb_id, u8 *buf, u32 len);   /* usb_dev = u8 */
++extern u32 cdc_read_data(const u8 usb_id, u8 *buf, u32 len);
++#define BG02_HAVE_CDC 1
++#else
++#define BG02_HAVE_CDC 0
++#endif
++
++static void bg02_cdc_printf(const char *fmt, ...)
++{
++#if BG02_HAVE_CDC
++    char line[128];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(line, sizeof(line), fmt, ap);
++    va_end(ap);
++    if (n > (int)sizeof(line) - 1) n = sizeof(line) - 1;
++    if (n > 0) cdc_write_data(0, (u8 *)line, n);
++#else
++    (void)fmt;
++#endif
++}
++
++/* returns the next command character from the host, or 0 */
++static char bg02_cdc_getc(void)
++{
++#if BG02_HAVE_CDC
++    static u8 rx[64];
++    static u32 n, i;
++    if (i >= n) { n = cdc_read_data(0, rx, sizeof(rx)); i = 0; }
++    if (i < n) return (char)rx[i++];
++#endif
++    return 0;
++}
++
++static u8 bg02_sample_active;
++#include "bg02_io.inc"
++
++/* Why did the chip last reset? Printed by the 'r' command over USB CDC. */
++#include "power/power_reset.h"
++static void bg02_cdc_reset_reason(void)
++{
++    static const struct { u8 id; const char *name; } t[] = {
++        { P33_VDDIO_POR_RST, "power-on" },        { P33_VDDIO_LVD_RST, "brown-out" },
++        { P33_WDT_RST, "watchdog(P33)" },          { P11_WDT_RST, "watchdog(P11)" },
++        { P33_PPINR_RST, "button-long-press" },    { P33_PPINR1_RST, "usb-5v-plug" },
++        { MSYS_LPMR_RST, "wake-from-soft-off" },   { P11_LPMR_RST, "wake-from-soft-off(P11)" },
++        { MSYS_P2M_RST, "wake-from-low-power" },   { P33_SOFT_RST, "software" },
++        { MSYS_SOFT_RST, "software(main)" },       { P11_SOFT_RST, "software(P11)" },
++    };
++    char buf[128];
++    int n = snprintf(buf, sizeof(buf), "reset:");
++    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]) && n < (int)sizeof(buf) - 24; i++) {
++        if (is_reset_source((enum RST_REASON)t[i].id)) n += snprintf(buf + n, sizeof(buf) - n, " %s", t[i].name);
++    }
++    bg02_cdc_printf("%s\r\n", buf);
++}
++
++#if BG02_SAMPLE_APP
++
++/* ---- Drawing benchmark (button 2 on the sample screen) -------------------------------------
++ * Five ways to get pixels on the panel, 2 s each, results shown on screen and in the log:
++ *   1 LVGL partial : move a small dot (LVGL redraws only what changed)
++ *   2 LVGL full    : invalidate the whole screen every tick
++ *   3 direct fill  : push pre-filled 16-row blocks straight to the panel DMA, no drawing
++ *   4 direct draw  : render a gradient into the blocks while the previous one is on the wire
++ *   5 direct + TE  : like 4, but each frame starts on the panel's TE pulse (no tearing)
++ *   6 round + TE   : like 5, but each block only sends the part inside the round window
++ *                    (~80 % of the pixels), so a frame fits in one TE period
++ * 3..5 borrow LVGL's two draw buffers and run in a priority-1 task; the UI task sleeps and keeps
++ * the heartbeat, so BLE and the watchdog stay alive. */
++extern void lcd_set_draw_area(int xstart, int xend, int ystart, int yend);
++extern void lcd_draw_kistart(u8 *buf, int xstart, int xend, int ystart, int yend);
++extern void lcd_draw_continue(u8 *buf, int xstart, int xend, int ystart, int yend);
++extern void lcd_wait_busy(void);
++extern void wdt_clear(void);
++extern unsigned long jiffies_usec(void);
++
++#define BB_W  240
++#define BB_H  240
++#define BB_BH 16                       /* rows per block = LVGL's draw buffer */
++#define BB_ROW_US 67                   /* 240 px * 16 bit at 57.6 MHz */
++#define BB_MS 2000
++static volatile u32 bg02_s_frames;        /* frames LVGL actually redrew (display monitor callback) */
++static u16 (*bb_buf)[BB_W * BB_BH];
++static unsigned long bb_kick_us;
++static volatile u8 bb_task_done;
++static u32 bb_fps10[6];
++static const char *const bb_name[6] = { "LVGL partial", "LVGL full", "direct fill", "direct draw", "direct+TE", "round+TE" };
++
++/* TE pin interrupt (weak hook in the LCD driver), once per panel refresh (~59.7 Hz) */
++static volatile u32 bb_te_cnt;
++void lv_lcd_te_sync_int_handler(void) { bb_te_cnt++; }
++
++/* lcd_wait_busy() sleeps a whole 10 ms tick if the DMA is still running: spin out the
++ * block's wire time first so it returns at once. */
++static unsigned long bb_need_us = BB_ROW_US * BB_BH + 40;
++static void bb_wait_dma(void)
++{
++    while (jiffies_usec() - bb_kick_us < bb_need_us) { }
++    lcd_wait_busy();
++}
++
++/* Visible window is a circle of radius 120: for each 16-row block, the widest chord. */
++static u8 bb_round_x0[BB_H / BB_BH];
++static void bb_round_init(void)
++{
++    for (int b = 0; b < BB_H / BB_BH; b++) {
++        int y0 = b * BB_BH, y1 = y0 + BB_BH - 1, dy;
++        if (y1 < 120) dy = 120 - y1 - 1; else if (y0 >= 120) dy = y0 - 120; else dy = 0;
++        int h = 0;
++        while ((h + 1) * (h + 1) + dy * dy <= 120 * 120 && h < 120) h++;
++        int x0 = (120 - h - 1) & ~1;          /* even start, one pixel of margin */
++        if (x0 < 0) x0 = 0;
++        bb_round_x0[b] = (u8)x0;
++    }
++}
++
++static void bb_render(u16 *blk, int y0, u32 frame, int x0, int w)
++{
++    for (int yy = 0; yy < BB_BH; yy++) {
++        int y = y0 + yy;
++        u16 *row = blk + yy * w - x0;
++        int bar = (int)(frame * 4 % BB_W);
++        for (int x = x0; x < x0 + w; x++) {
++            int r = (x + (int)frame * 2) & 0xFF, g = (y * 255) / BB_H, b = 255 - r;
++            u16 c = (u16)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
++            if (x >= bar && x < bar + 12) c = 0xFFFF;
++            row[x] = c;
++        }
++    }
++}
++
++static void bb_push_frame(int draw, int te, u32 frame, int round)
++{
++    if (te) {   /* wait for the next refresh to begin (give up after 20 ms) */
++        u32 c = bb_te_cnt; unsigned long t0 = jiffies_usec();
++        while (bb_te_cnt == c && jiffies_usec() - t0 < 20000) { }
++    }
++    if (!round) lcd_set_draw_area(0, BB_W - 1, 0, BB_H - 1);
++    for (int b = 0; b < BB_H / BB_BH; b++) {
++        u16 *blk = bb_buf[b & 1];
++        int y0 = b * BB_BH;
++        int x0 = round ? bb_round_x0[b] : 0, w = BB_W - 2 * x0;
++        if (draw) bb_render(blk, y0, frame, x0, w);   /* overlaps with the DMA of the previous block */
++        if (b) bb_wait_dma();
++        if (round) {   /* new window per block: only the chord inside the circle */
++            lcd_set_draw_area(x0, x0 + w - 1, y0, y0 + BB_BH - 1);
++            lcd_draw_kistart((u8 *)blk, x0, x0 + w - 1, y0, y0 + BB_BH - 1);
++        } else if (b == 0) {
++            lcd_draw_kistart((u8 *)blk, 0, BB_W - 1, y0, y0 + BB_BH - 1);
++        } else {
++            lcd_draw_continue((u8 *)blk, 0, BB_W - 1, y0, y0 + BB_BH - 1);
++        }
++        bb_need_us = (unsigned long)w * BB_BH * BB_ROW_US / BB_W + 40;
++        bb_kick_us = jiffies_usec();
++    }
++    bb_wait_dma();
++}
++
++static void bb_direct_task(void *p)
++{
++    (void)p;
++    for (int i = 0; i < BB_W * BB_BH; i++) { bb_buf[0][i] = 0x4208; bb_buf[1][i] = 0x630C; }
++    bb_round_init();
++    for (int t = 2; t < 6; t++) {
++        u32 t0 = timer_get_ms(), n = 0;
++        while (timer_get_ms() - t0 < BB_MS) {
++            bb_push_frame(t >= 3, t >= 4, n++, t == 5);
++            wdt_clear();
++            if ((n & 15) == 0) os_time_dly(1);   /* let lower-priority housekeeping run */
++        }
++        bb_fps10[t] = n * 10000 / (timer_get_ms() - t0);
++    }
++    bb_task_done = 1;
++    for (;;) os_time_dly(100);
++}
++
++static void bg02_sample_poll(void);
++static lv_obj_t *bg02_s_arc, *bg02_s_info, *bg02_s_res;
++
++/* LVGL tests run the way an app normally drives LVGL: change something, lv_timer_handler(),
++ * sleep one tick. Frames are counted in the display monitor callback, i.e. only refreshes
++ * LVGL really rendered and flushed. (A lv_refr_now() loop gave 800 "fps" here, so it does not seem to render in this
++ * SDK port, whose refresh is decoupled from the LVGL timer.) */
++static void bb_lvgl_test(int t)
++{
++    u32 t0 = timer_get_ms(), f0 = bg02_s_frames;
++    u16 a = 0;
++    while (timer_get_ms() - t0 < BB_MS) {
++        if (t == 1) lv_obj_invalidate(lv_scr_act());
++        a = (a + 6) % 360;
++        lv_obj_align(bg02_s_arc, LV_ALIGN_CENTER, (lv_trigo_sin(a) * 110) >> LV_TRIGO_SHIFT,
++                     -((lv_trigo_cos(a) * 110) >> LV_TRIGO_SHIFT));
++        lv_timer_handler();
++        bg02_boot_guard_poll();
++        os_time_dly(1);
++    }
++    bb_fps10[t] = (bg02_s_frames - f0) * 10000 / (timer_get_ms() - t0);
++}
++
++static void bg02_bench_run(void)
++{
++    lv_label_set_text(bg02_s_res, "benchmark...");
++    lv_timer_handler();
++    bb_lvgl_test(0);
++    bb_lvgl_test(1);
++
++    lv_disp_t *disp = lv_disp_get_default();
++    lv_disp_draw_buf_t *db = disp ? disp->driver->draw_buf : NULL;
++    if (db && db->buf1 && db->buf2 && db->size >= BB_W * BB_BH &&
++        (u8 *)db->buf2 == (u8 *)db->buf1 + BB_W * BB_BH * 2) {
++        bb_buf = (void *)db->buf1;
++        bb_task_done = 0;
++        if (os_task_create(bb_direct_task, NULL, 1, 512, 0, "bg02_bench") == 0) {
++            while (!bb_task_done) { wdt_clear(); bg02_boot_guard_poll(); os_time_dly(10); }
++            os_task_del("bg02_bench");
++        }
++        bb_buf = NULL;
++    } else {
++        printf("BG02-BENCH: LVGL draw buffers not usable for direct drawing\n");
++    }
++
++    char txt[200]; int len = 0;
++    for (int t = 0; t < 6; t++) {
++        printf("BG02-BENCH %-12s %lu.%lu fps\n", bb_name[t], (unsigned long)(bb_fps10[t] / 10), (unsigned long)(bb_fps10[t] % 10));
++        bg02_cdc_printf("bench %-12s %lu.%lu fps\r\n", bb_name[t], (unsigned long)(bb_fps10[t] / 10), (unsigned long)(bb_fps10[t] % 10));
++        len += snprintf(txt + len, sizeof(txt) - len, "%s %lu.%lu\n", bb_name[t],
++                        (unsigned long)(bb_fps10[t] / 10), (unsigned long)(bb_fps10[t] % 10));
++    }
++    lv_label_set_text(bg02_s_res, txt);
++    lv_obj_add_flag(bg02_s_info, LV_OBJ_FLAG_HIDDEN);   /* results take the middle until the next press */
++    lv_obj_align(bg02_s_res, LV_ALIGN_CENTER, 0, 15);
++    lv_obj_invalidate(lv_scr_act());   /* the direct tests drew over everything */
++}
++static u16 bg02_s_rot;
++static u32 bg02_s_t_info, bg02_s_n1, bg02_s_n2;
++static u8 bg02_s_last = NO_KEY;
++static u8 bg02_s_bench_req, bg02_s_sleep_req, bg02_s_asleep;
++static const lv_color_t *bg02_s_col;
++static u32 bg02_s_frames0, bg02_s_fps;
++
++static void bg02_s_monitor(lv_disp_drv_t *drv, uint32_t time_ms, uint32_t px)
++{
++    (void)drv; (void)time_ms; (void)px;
++    bg02_s_frames++;
++}
++static const lv_color_t bg02_s_cols[3] = { LV_COLOR_MAKE(0, 200, 255), LV_COLOR_MAKE(255, 160, 0), LV_COLOR_MAKE(120, 255, 80) };
++
++static void bg02_sample_start(void)
++{
++    lv_obj_t *scr = lv_obj_create(NULL);
++    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
++    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
++    bg02_sample_active = 1;
++    if (g_bg02_safe) { lv_scr_load(scr); return; }   /* SAFE MODE: only the banner (layer_top) */
++
++    lv_obj_t *ring = lv_obj_create(scr);          /* thin ring along the edge */
++    lv_obj_set_size(ring, 220, 220);
++    lv_obj_center(ring);
++    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
++    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
++    lv_obj_set_style_border_width(ring, 2, 0);
++    lv_obj_set_style_border_color(ring, lv_color_make(50, 50, 50), 0);
++    lv_obj_clear_flag(ring, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
++
++    bg02_s_arc = lv_obj_create(scr);              /* dot running around the ring */
++    lv_obj_set_size(bg02_s_arc, 18, 18);
++    lv_obj_set_style_radius(bg02_s_arc, LV_RADIUS_CIRCLE, 0);
++    lv_obj_set_style_border_width(bg02_s_arc, 0, 0);
++    lv_obj_clear_flag(bg02_s_arc, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
++    bg02_s_col = &bg02_s_cols[0];
++    lv_obj_set_style_bg_color(bg02_s_arc, *bg02_s_col, 0);
++
++    lv_obj_t *t = lv_label_create(scr);
++    lv_obj_set_style_text_font(t, &lv_font_montserrat_36, 0);
++    lv_obj_set_style_text_color(t, lv_color_white(), 0);
++    lv_label_set_text(t, "BG02");
++    lv_obj_align(t, LV_ALIGN_CENTER, 0, -70);
++
++    bg02_s_info = lv_label_create(scr);
++    lv_obj_set_style_text_color(bg02_s_info, lv_color_make(200, 200, 200), 0);
++    lv_obj_set_style_text_align(bg02_s_info, LV_TEXT_ALIGN_CENTER, 0);
++    lv_label_set_text(bg02_s_info, "");
++    lv_obj_align(bg02_s_info, LV_ALIGN_CENTER, 0, 10);
++
++    bg02_s_res = lv_label_create(scr);
++    lv_obj_set_style_text_color(bg02_s_res, lv_color_make(120, 220, 120), 0);
++    lv_obj_set_style_text_align(bg02_s_res, LV_TEXT_ALIGN_CENTER, 0);
++    lv_label_set_text(bg02_s_res, "button 1: sleep\nbutton 2: benchmark");
++    lv_obj_align(bg02_s_res, LV_ALIGN_CENTER, 0, 70);
++
++    lv_scr_load(scr);
++    lv_disp_get_default()->driver->monitor_cb = bg02_s_monitor;
++}
++
++/* Called every ~10 ms from the UI main loop. Keep it short: never block this task. */
++static void bg02_sample_poll(void)
++{
++    extern volatile u8 g_badge_adkey_kv;
++    extern u16 get_vbat_value(void);
++    if (g_bg02_safe) return;
++    u8 kv = g_badge_adkey_kv;
++    {   /* host commands over USB CDC, checked every 100 ms */
++        static u32 t_cdc;
++        u32 tn = timer_get_ms();
++        if (tn - t_cdc >= 100) {
++            extern u16 get_vbat_value(void);
++            extern volatile u16 g_bg02_key_ad;
++            t_cdc = tn;
++            char c = bg02_cdc_getc();
++            if (c == 's') bg02_cdc_printf("status up=%lus mV=%u ad=%u b1=%lu b2=%lu sleep=%u upd/s=%lu\r\n",
++                                          (unsigned long)(tn / 1000), get_vbat_value(), g_bg02_key_ad,
++                                          (unsigned long)bg02_s_n1, (unsigned long)bg02_s_n2, bg02_s_asleep,
++                                          (unsigned long)bg02_s_fps);
++            else if (c == 'b' && !bg02_s_asleep) { bg02_cdc_printf("bench: running (~12 s)\r\n"); bg02_bench_run(); bg02_s_t_info = 0; return; }
++            else if (c == 'r') bg02_cdc_reset_reason();
++            else if (c == 'i') bg02_cmd_i2c();
++            else if (c == 'u') bg02_cmd_uart();
++            else if (c == 'h' || c == '?') bg02_cdc_printf("BG02 sample: s = status, b = benchmark, r = last reset reason, i = I2C scan, u = UART test, h = help\r\n");
++        }
++    }
++    if (bg02_s_asleep) {   /* screen off: any button (on release) wakes it, nothing is redrawn */
++        if (kv != NO_KEY) bg02_s_last = kv;
++        else if (bg02_s_last != NO_KEY) {
++            extern int lcd_sleep_ctrl(u8 enter);
++            extern void lcd_reinit_wait_finish(void);
++            extern int lcd_drv_backlight_ctrl(u8 percent);
++            bg02_s_last = NO_KEY;
++            bg02_s_asleep = 0;
++            lcd_sleep_ctrl(0);                 /* panel power on, re-init task starts */
++            lcd_reinit_wait_finish();
++            lcd_drv_backlight_ctrl(100);
++            lv_obj_invalidate(lv_scr_act());
++            printf("BG02: wake\n");
++        }
++        return;
++    }
++    if (bg02_s_sleep_req && kv == NO_KEY) {   /* button 1 released (< 3 s): screen off */
++        extern int lcd_sleep_ctrl(u8 enter);
++        bg02_s_sleep_req = 0;
++        bg02_s_last = NO_KEY;
++        bg02_s_asleep = 1;
++        printf("BG02: sleep (display off, BLE stays on)\n");
++        lcd_sleep_ctrl(1);                     /* backlight 0 + panel sleep + power down */
++        return;
++    }
++    if (kv != bg02_s_last && kv != NO_KEY && lv_obj_has_flag(bg02_s_info, LV_OBJ_FLAG_HIDDEN)) {
++        lv_obj_clear_flag(bg02_s_info, LV_OBJ_FLAG_HIDDEN);   /* any press: back from the results */
++        lv_label_set_text(bg02_s_res, "button 1: sleep\nbutton 2: benchmark");
++        lv_obj_align(bg02_s_res, LV_ALIGN_CENTER, 0, 70);
++        bg02_s_last = kv;
++        return;
++    }
++    if (kv != bg02_s_last) {               /* count presses on the down edge */
++        if (kv == KEY_AD_NUM0) { bg02_s_n1++; bg02_s_col = &bg02_s_cols[1]; bg02_s_sleep_req = 1; }
++        if (kv == KEY_AD_NUM1) { bg02_s_n2++; bg02_s_col = &bg02_s_cols[2]; if (!bg02_s_asleep) bg02_s_bench_req = 1; }
++        if (kv == NO_KEY) bg02_s_col = &bg02_s_cols[0];
++        lv_obj_set_style_bg_color(bg02_s_arc, *bg02_s_col, 0);
++        bg02_s_last = kv;
++    }
++    if (bg02_s_bench_req && kv == NO_KEY) {   /* start on release, so the hold timers stay quiet */
++        bg02_s_bench_req = 0;
++        bg02_bench_run();
++        bg02_s_t_info = 0;
++        return;
++    }
++    bg02_s_rot = (bg02_s_rot + 3) % 360;            /* one lap in ~1.2 s */
++    lv_obj_align(bg02_s_arc, LV_ALIGN_CENTER, (lv_trigo_sin(bg02_s_rot) * 110) >> LV_TRIGO_SHIFT,
++                 -((lv_trigo_cos(bg02_s_rot) * 110) >> LV_TRIGO_SHIFT));
++
++    u32 now = timer_get_ms();
++    if (now - bg02_s_t_info >= 250) {
++        u32 dt = now - bg02_s_t_info;
++        if (bg02_s_t_info && dt) bg02_s_fps = (bg02_s_frames - bg02_s_frames0) * 1000 / dt;
++        bg02_s_frames0 = bg02_s_frames;
++        bg02_s_t_info = now;
++        extern volatile u16 g_bg02_key_ad; extern volatile u8 g_bg02_key_pb7;
++        lv_label_set_text_fmt(bg02_s_info, "custom firmware\nup %lu s   %u mV\n%lu upd/s   AD %u%s\nbutton 1: %lu%s\nbutton 2: %lu%s",
++                              (unsigned long)(now / 1000), get_vbat_value(), (unsigned long)bg02_s_fps,
++                              g_bg02_key_ad, g_bg02_key_pb7 ? " L" : "",
++                              (unsigned long)bg02_s_n1, kv == KEY_AD_NUM0 ? "  *" : "",
++                              (unsigned long)bg02_s_n2, kv == KEY_AD_NUM1 ? "  *" : "");
++    }
++}
++#else
++static void bg02_sample_start(void) {}
++static void bg02_sample_poll(void) {}
++#endif
++
++/* The OEM area table (oem_DG01.bin) fixes the code area, so app.bin must be exactly 0xF2180
++ * bytes. tools/build.sh resizes this pad automatically and rebuilds once. */
++__attribute__((used)) const u8 bg02_pad[246768] = {0x42, 0x47, 0x30, 0x32};
++
++#endif
+diff --git a/SDK/apps/common/ui/lvgl_v8/bg02_io.inc b/SDK/apps/common/ui/lvgl_v8/bg02_io.inc
+new file mode 100644
+index 0000000..26fccea
+--- /dev/null
++++ b/SDK/apps/common/ui/lvgl_v8/bg02_io.inc
+@@ -0,0 +1,187 @@
++/* bg02_io.inc: I2C and UART on the board pads. Included from bg02_bridge.inc.
++ *
++ *   I2C   SDA = PA5, SCL = PA6 (the two joined pads). Bit-banged, about 100 kHz.
++ *   UART  TX = PA4 (MIC+), RX = PB8 (the "V" pad). 19200 8N1, 3.2 V levels.
++ *         TX is bit-banged with interrupts off for one byte at a time.
++ *         RX uses a hardware UART with DMA.
++ *
++ * Commands over USB serial: 'i' scans the I2C bus, 'u' sends a line on TX and prints what
++ * arrived on RX. With a jumper from MIC+ to "V", 'u' shows its own lines.
++ */
++#include "uart.h"
++#include "gpio.h"
++
++#define IO_SDA  IO_PORTA_05
++#define IO_SCL  IO_PORTA_06
++#define IO_TX   IO_PORTA_04
++#define IO_RX   IO_PORTB_08
++#define IO_BAUD 19200
++
++extern void udelay(u32 usec);
++extern void local_irq_disable(void);
++extern void local_irq_enable(void);
++
++/* ---- I2C ---------------------------------------------------------------- */
++static inline void i2c_low(u32 io)  { gpio_set_mode(IO_PORT_SPILT(io), PORT_OUTPUT_LOW); }
++static inline void i2c_high(u32 io) { gpio_set_mode(IO_PORT_SPILT(io), PORT_INPUT_PULLUP_10K); }
++static inline void i2c_wait(void)   { udelay(5); }
++
++static void i2c_scl_high(void)
++{
++    i2c_high(IO_SCL);
++    for (int i = 0; i < 200 && !gpio_read(IO_SCL); i++) udelay(1);   /* clock stretching */
++}
++static void i2c_start(void)
++{
++    i2c_high(IO_SDA); i2c_scl_high(); i2c_wait();
++    i2c_low(IO_SDA); i2c_wait();
++    i2c_low(IO_SCL); i2c_wait();
++}
++static void i2c_stop(void)
++{
++    i2c_low(IO_SDA); i2c_wait();
++    i2c_scl_high(); i2c_wait();
++    i2c_high(IO_SDA); i2c_wait();
++}
++static int i2c_put(u8 b)                       /* returns 1 on ACK */
++{
++    for (int i = 0; i < 8; i++, b <<= 1) {
++        if (b & 0x80) i2c_high(IO_SDA); else i2c_low(IO_SDA);
++        i2c_wait(); i2c_scl_high(); i2c_wait(); i2c_low(IO_SCL);
++    }
++    i2c_high(IO_SDA); i2c_wait(); i2c_scl_high(); i2c_wait();
++    int ack = !gpio_read(IO_SDA);
++    i2c_low(IO_SCL); i2c_wait();
++    return ack;
++}
++static u8 i2c_get(int ack)
++{
++    u8 b = 0;
++    i2c_high(IO_SDA);
++    for (int i = 0; i < 8; i++) {
++        i2c_scl_high(); i2c_wait();
++        b = (u8)(b << 1) | (gpio_read(IO_SDA) ? 1 : 0);
++        i2c_low(IO_SCL); i2c_wait();
++    }
++    if (ack) i2c_low(IO_SDA); else i2c_high(IO_SDA);
++    i2c_wait(); i2c_scl_high(); i2c_wait(); i2c_low(IO_SCL); i2c_wait();
++    i2c_high(IO_SDA);
++    return b;
++}
++static int bg02_i2c_probe(u8 addr)
++{
++    i2c_start();
++    int ack = i2c_put((u8)(addr << 1));
++    i2c_stop();
++    return ack;
++}
++static int __attribute__((unused)) bg02_i2c_write(u8 addr, u8 reg, u8 val)
++{
++    i2c_start();
++    int ok = i2c_put((u8)(addr << 1)) && i2c_put(reg) && i2c_put(val);
++    i2c_stop();
++    return ok ? 0 : -1;
++}
++static int bg02_i2c_read(u8 addr, u8 reg, u8 *buf, int len)
++{
++    i2c_start();
++    if (!i2c_put((u8)(addr << 1)) || !i2c_put(reg)) { i2c_stop(); return -1; }
++    i2c_start();
++    if (!i2c_put((u8)(addr << 1) | 1)) { i2c_stop(); return -1; }
++    for (int i = 0; i < len; i++) buf[i] = i2c_get(i < len - 1);
++    i2c_stop();
++    return len;
++}
++
++/* ---- UART --------------------------------------------------------------- */
++static u32 uart_spin_bit;                      /* spin count for one bit */
++static s32 uart_rx_dev = -1;
++static u8 uart_rx_buf[128] __attribute__((aligned(4)));
++
++static void __attribute__((noinline)) uart_spin(u32 n) { volatile u32 i = n; while (i) i--; }
++
++static u32 uart_time_64_bits(u32 spin)         /* us for 64 idle (high) bits, best of 5 */
++{
++    u32 best = 0xffffffff;
++    for (int r = 0; r < 5; r++) {
++        unsigned long t0 = jiffies_usec();
++        for (int b = 0; b < 64; b++) { gpio_write(IO_TX, 1); uart_spin(spin); }
++        u32 d = jiffies_usec() - t0;
++        if (d < best) best = d;
++        os_time_dly(1);
++    }
++    return best;
++}
++static void uart_rx_event(uart_dev u, enum uart_event e) { (void)u; (void)e; }
++
++static void bg02_uart_init(void)
++{
++    if (uart_spin_bit) return;
++    gpio_set_mode(IO_PORT_SPILT(IO_TX), PORT_OUTPUT_HIGH);
++    u32 k1 = 100, k2 = 600, a = uart_time_64_bits(k1), b = uart_time_64_bits(k2);
++    u32 want = 64u * 1000000u / IO_BAUD;
++    uart_spin_bit = 1;
++    if (b > a) {
++        long long k = k1 + (long long)((long)want - (long)a) * (k2 - k1) / (long)(b - a);
++        if (k > 1 && k < 100000) uart_spin_bit = (u32)k;
++    }
++    struct uart_config uc = { .baud_rate = IO_BAUD, .tx_pin = 0xffff, .rx_pin = IO_RX,
++                              .parity = UART_PARITY_DISABLE, .tx_wait_mutex = 0 };
++    uart_rx_dev = uart_init(-1, &uc);
++    if (uart_rx_dev < 0) return;
++    static struct uart_dma_config dc;
++    dc.rx_timeout_thresh = 1000;
++    dc.frame_size = sizeof(uart_rx_buf);
++    dc.rx_cbuffer = uart_rx_buf;
++    dc.rx_cbuffer_size = sizeof(uart_rx_buf);
++    dc.irq_callback = uart_rx_event;
++    dc.event_mask = UART_EVENT_RX_DATA | UART_EVENT_RX_TIMEOUT | UART_EVENT_RX_FIFO_OVF;
++    if (uart_dma_init(uart_rx_dev, &dc) < 0) uart_rx_dev = -1;
++}
++static void bg02_uart_write(const u8 *p, int n)
++{
++    for (int i = 0; i < n; i++) {
++        u16 w = (u16)(0x200 | (p[i] << 1));    /* start 0, 8 data bits, stop 1 */
++        local_irq_disable();
++        for (int k = 0; k < 10; k++) { gpio_write(IO_TX, (w >> k) & 1); uart_spin(uart_spin_bit); }
++        local_irq_enable();
++    }
++}
++static int bg02_uart_read(u8 *p, int max)      /* returns at once */
++{
++    if (uart_rx_dev < 0) return 0;
++    int n = uart_recv_bytes(uart_rx_dev, p, max);
++    return n > 0 ? n : 0;
++}
++
++/* ---- commands ----------------------------------------------------------- */
++static void bg02_cmd_i2c(void)
++{
++    i2c_high(IO_SDA); i2c_high(IO_SCL); udelay(50);
++    if (!gpio_read(IO_SDA) || !gpio_read(IO_SCL)) {
++        bg02_cdc_printf("i2c: SDA or SCL is held low\r\n");
++        return;
++    }
++    char line[100];
++    int n = snprintf(line, sizeof(line), "i2c:"), found = 0;
++    for (u8 a = 0x08; a < 0x78 && n < (int)sizeof(line) - 8; a++) {
++        if (bg02_i2c_probe(a)) { n += snprintf(line + n, sizeof(line) - n, " 0x%02X", a); found++; }
++    }
++    bg02_cdc_printf("%s%s\r\n", line, found ? "" : " no device");
++    u8 id;
++    if (bg02_i2c_read(0x68, 0x75, &id, 1) == 1) bg02_cdc_printf("i2c: 0x68 WHO_AM_I = 0x%02X\r\n", id);
++}
++static void bg02_cmd_uart(void)
++{
++    static u32 count;
++    bg02_uart_init();
++    u8 rx[48];
++    while (bg02_uart_read(rx, sizeof(rx))) { }                 /* drop old bytes */
++    char tx[32];
++    int len = snprintf(tx, sizeof(tx), "bg02 uart %lu", (unsigned long)++count);
++    bg02_uart_write((const u8 *)tx, len);
++    os_time_dly(2);
++    int got = bg02_uart_read(rx, sizeof(rx) - 1);
++    rx[got] = 0;
++    bg02_cdc_printf("uart: sent \"%s\", received %d byte(s) \"%s\"\r\n", tx, got, rx);
++}
+diff --git a/SDK/apps/common/ui/lvgl_v8/lv_conf.h b/SDK/apps/common/ui/lvgl_v8/lv_conf.h
+index 28f0935..839676e 100644
+--- a/SDK/apps/common/ui/lvgl_v8/lv_conf.h
++++ b/SDK/apps/common/ui/lvgl_v8/lv_conf.h
+@@ -228,3 +228,3 @@ extern unsigned int timer_get_ms(void);
+ *LV_LOG_LEVEL_NONE        Do not log anything*/
+-#define LV_LOG_LEVEL LV_LOG_LEVEL_WARN
++#define LV_LOG_LEVEL LV_LOG_LEVEL_USER   /* BG02: size budget (was WARN) */
+ 
+@@ -252,3 +252,3 @@ extern unsigned int timer_get_ms(void);
+  *If LV_USE_LOG is enabled an error message will be printed on failure*/
+-#define LV_USE_ASSERT_NULL          1   /*Check if the parameter is NULL. (Very fast, recommended)*/
++#define LV_USE_ASSERT_NULL          0   /* BG02: size budget */   /*Check if the parameter is NULL. (Very fast, recommended)*/
+ #define LV_USE_ASSERT_MALLOC        1   /*Checks is the memory is successfully allocated or no. (Very fast, recommended)*/
+diff --git a/SDK/apps/common/ui/lvgl_v8/lvgl_main.c b/SDK/apps/common/ui/lvgl_v8/lvgl_main.c
+index c0e51b7..86ede4a 100644
+--- a/SDK/apps/common/ui/lvgl_v8/lvgl_main.c
++++ b/SDK/apps/common/ui/lvgl_v8/lvgl_main.c
+@@ -27,2 +27,3 @@
+ #include "lock_wallpaper.h"             /* embedded 144x144 RGB565 lock-screen wallpaper */
++#include "bg02_bridge.inc"              /* BG02: boot guard + size pad */
+ 
+@@ -2653,2 +2654,9 @@ _WEAK_ void jl_gui_init(void)
+      * lock image; a swipe opens the menu; the menu's "Lock" button returns here. */
++#if BG02_SAMPLE_APP
++    {   /* BG02: the sample app replaces the menu; build nothing else, just light the panel */
++        extern int lcd_drv_backlight_ctrl(u8 percent);
++        lcd_drv_backlight_ctrl(g_bright_pct[g_bright_idx]);
++        return;
++    }
++#endif
+     badge_menu_build();
+@@ -2753,2 +2761,4 @@ static void lvgl_main_task(void *priv)
+     ble_on();   /* BG02 experimental: advertise at boot for recovery. */
++    bg02_boot_guard_start();   /* BG02: boot-fail counter + SAFE MODE decision */
++    bg02_sample_start();   /* BG02: sample app (BG02_SAMPLE_APP); blank screen in SAFE MODE */
+     /* NOTE: no classic close at boot. Classic already boots non-discoverable/non-connectable
+@@ -2762,2 +2772,9 @@ static void lvgl_main_task(void *priv)
+         while (1) {
++            bg02_boot_guard_poll();   /* BG02: liveness heartbeat + good-boot mark */
++            if (bg02_sample_active) {   /* BG02: sample app owns the loop */
++                bg02_sample_poll();
++                lv_timer_handler();
++                os_time_dly(1);
++                continue;
++            }
+             /* g_badge_adkey_kv is kept fresh by the key-scan system timer regardless of
+diff --git a/SDK/apps/watch/board/adkey_config.c b/SDK/apps/watch/board/adkey_config.c
+index c728f9b..dddefa4 100644
+--- a/SDK/apps/watch/board/adkey_config.c
++++ b/SDK/apps/watch/board/adkey_config.c
+@@ -90,4 +90,11 @@ const struct adkey_platform_data *get_adkey_platform_data()
+     platform_data.ad_channel = adc_io2ch(platform_data.adkey_pin);
+-    platform_data.long_press_enable = 0;   // no HW long-press reset (avoids accidental resets when holding a navigation button)
+-    platform_data.long_press_time = 8;
++    /* BG02: hardware long-press reset on PB7 (P33 PINR). It is the only recovery that works
++     * when the whole chip is stuck or in soft-off: the software recovery in adkey.c runs from
++     * a timer and dies with the system. 16 s, so it stays clear of the software actions
++     * (3-8 s reboot, 8 s UBOOT). Both buttons pull PB7 digitally low, so either one works. */
++#ifndef BG02_HW_RESET_S
++#define BG02_HW_RESET_S 16
++#endif
++    platform_data.long_press_enable = BG02_HW_RESET_S ? 1 : 0;
++    platform_data.long_press_time = BG02_HW_RESET_S;
+ 
+@@ -108,5 +115,8 @@ const struct adkey_platform_data *get_adkey_platform_data()
+ #else
+-    platform_data.ad_value[0] = 342;   platform_data.key_value[0] = KEY_AD_NUM2;  // both      (AD <= 342)
+-    platform_data.ad_value[1] = 571;   platform_data.key_value[1] = KEY_AD_NUM0;  // button 1  (343..571)
+-    platform_data.ad_value[2] = 1500;  platform_data.key_value[2] = KEY_AD_NUM1;  // button 2  (572..1500)
++    /* BG02 (both the 2026-11 and the 2026-12 lot, measured): one button pulls PB7 to 0
++     * (AD 0, PB7 digital low), the other sits on the divider (AD ~250 on the 2026-12 lot,
++     * ~370 on the 2026-11 lot). Pressing both reads 0 as well -> not detectable. */
++    platform_data.ad_value[0] = 120;   platform_data.key_value[0] = KEY_AD_NUM0;  // AD 0..120    = button 1
++    platform_data.ad_value[1] = 1500;  platform_data.key_value[1] = KEY_AD_NUM1;  // AD 121..1500 = button 2
++    platform_data.ad_value[2] = 0xffff; platform_data.key_value[2] = KEY_AD_NUM1;
+ #endif
+diff --git a/SDK/apps/watch/board/br35/board_ac707n_demo/board_ac707n_demo_cfg.h b/SDK/apps/watch/board/br35/board_ac707n_demo/board_ac707n_demo_cfg.h
+index 2f578c3..2b82825 100644
+--- a/SDK/apps/watch/board/br35/board_ac707n_demo/board_ac707n_demo_cfg.h
++++ b/SDK/apps/watch/board/br35/board_ac707n_demo/board_ac707n_demo_cfg.h
+@@ -429,3 +429,3 @@
+ //*********************************************************************************//
+-#define TCFG_RDEC_KEY_ENABLE					ENABLE_THIS_MOUDLE //是否使能RDEC按键
++#define TCFG_RDEC_KEY_ENABLE					DISABLE_THIS_MOUDLE /* BG02: no encoder; it held USB DP/DM with pull-ups */ //是否使能RDEC按键
+ //RDEC0配置
+diff --git a/SDK/apps/watch/board/br35/sdk_config.h b/SDK/apps/watch/board/br35/sdk_config.h
+index 7618868..e248030 100644
+--- a/SDK/apps/watch/board/br35/sdk_config.h
++++ b/SDK/apps/watch/board/br35/sdk_config.h
+@@ -16,3 +16,25 @@
+ #if TCFG_DEBUG_UART_ENABLE
++#ifndef BG02_USB_CDC
++#define BG02_USB_CDC 1   /* BG02: 1 = USB CDC serial (log lines + commands) on the D+/D- pads while the app runs */
++#endif
++#if BG02_USB_CDC
++#undef  TCFG_USB_CDC_BACKGROUND_RUN
++#define TCFG_USB_CDC_BACKGROUND_RUN 1
++#define BG02_LOG_ON_USB_DM 0   /* the UART log cannot share D- with USB: it moves to PA4 */
++#endif
++#if BG02_USB_CDC
++/* PA4 (MIC+) is the application UART TX (bg02_io.inc), so the debug log is off.
++ * To get the log back on PA4, remove these two lines and do not use the 'u' command. */
++#undef  TCFG_DEBUG_UART_ENABLE
++#define TCFG_DEBUG_UART_ENABLE 0
++#endif
++#ifndef BG02_LOG_ON_USB_DM
++#define BG02_LOG_ON_USB_DM 1   /* BG02: 1 = debug log (115200 8N1) on the USB D- pad, 0 = on PA4 (MIC+ pad) */
++#endif
++#if BG02_LOG_ON_USB_DM
++#define TCFG_DEBUG_UART_TX_PIN IO_PORT_DM
++#define TCFG_DATA_EXPORT_UART_TX_PORT IO_PORT_DP /* unused PCM export; keep it off the log pin */
++#else
+ #define TCFG_DEBUG_UART_TX_PIN IO_PORTA_04 // output IO  (badge: PA4 is the exposed debug pin; was IO_PORTB_03)
++#endif
+ #define TCFG_DEBUG_UART_BAUDRATE 115200 // baud  (badge: 115200; was 2000000)
+diff --git a/SDK/cpu/br35/ui_driver/lcd_drive/lcd_spi/lcd_spi_st7789v_240x240.c b/SDK/cpu/br35/ui_driver/lcd_drive/lcd_spi/lcd_spi_st7789v_240x240.c
+index 11bd492..d927f19 100644
+--- a/SDK/cpu/br35/ui_driver/lcd_drive/lcd_spi/lcd_spi_st7789v_240x240.c
++++ b/SDK/cpu/br35/ui_driver/lcd_drive/lcd_spi/lcd_spi_st7789v_240x240.c
+@@ -21,4 +21,24 @@
+ 
+-#define SCR_X       0
++/* BG02: the visible 240x240 window is RAM rows 40..279 (measured on the panel).
++ * BG02_LCD_ROT: 0 / 90 / 180 / 270. */
++#ifndef BG02_LCD_ROT
++#define BG02_LCD_ROT 0
++#endif
++#if BG02_LCD_ROT == 90
++#define BG02_MADCTL 0x60
++#define SCR_X       40
++#define SCR_Y       0
++#elif BG02_LCD_ROT == 270
++#define BG02_MADCTL 0xA0
++#define SCR_X       40
+ #define SCR_Y       0
++#elif BG02_LCD_ROT == 180
++#define BG02_MADCTL 0xC0
++#define SCR_X       0
++#define SCR_Y       40
++#else
++#define BG02_MADCTL 0x00
++#define SCR_X       0
++#define SCR_Y       40
++#endif
+ #define SCR_W       LCD_WIDTH
+@@ -41,3 +61,4 @@ static const u8 lcd_spi_bg02_st7789_cmd_list_poweron[] ALIGNED(4) = {
+     _BEGIN_, REGFLAG_DELAY, 120, _END_,
+-    _BEGIN_, 0x36, 0x00, _END_,
++    _BEGIN_, 0x36, BG02_MADCTL, _END_,
++    _BEGIN_, 0x35, _END_,            /* BG02: tearing effect line on */
+     _BEGIN_, 0x3A, 0x05, _END_,
+@@ -55,5 +76,4 @@ static const u8 lcd_spi_bg02_st7789_cmd_list_poweron[] ALIGNED(4) = {
+     _BEGIN_, 0xE1, 0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20, 0x23, _END_,
+-    _BEGIN_, 0X21, _END_,
+-    _BEGIN_, 0X2A, 0x00, 0x00, 0x00, 0xEF, _END_,
+-    _BEGIN_, 0X2B, 0x00, 0x00, 0x00, 0xEF, _END_,
++    _BEGIN_, 0X2A, 0x00, SCR_X, (SCR_X + 239) >> 8, (SCR_X + 239) & 0xFF, _END_,
++    _BEGIN_, 0X2B, 0x00, SCR_Y, (SCR_Y + 239) >> 8, (SCR_Y + 239) & 0xFF, _END_,
+     _BEGIN_, 0X29, _END_,
+@@ -124,3 +144,3 @@ static const struct dbi_param lcd_spi_bg02_st7789_param = {
+ 
+-    .fps = 15,   
++    .fps = 60,   /* BG02: sets the DBI clock */   
+ 
