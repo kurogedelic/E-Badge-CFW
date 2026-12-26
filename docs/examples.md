@@ -15,9 +15,6 @@ Flash `out/firmware-candidate.ufw` as described in [install.md](install.md). Bui
 | `bounce` | a ball bouncing inside the round screen | speed | colour |
 | `hello` | text, button counts, uptime, battery voltage | count | count |
 
-The gamma of the current LCD init table is wrong, so `colortest` does not look even. That is
-expected for now.
-
 Screen sleep and the benchmark belong to the sample app and are not available in an example.
 Holding a button to reboot, safe mode and the USB serial commands `s`, `r`, `i` and `u` still work.
 

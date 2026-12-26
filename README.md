@@ -23,8 +23,8 @@ which is where the Bluetooth update path comes from.
   screen off and on, button 2 runs a drawing benchmark. Set `BG02_SAMPLE_APP 0` to get the
   bg02_byof badge menu instead (that one needs touch).
 * Examples: a colour test, a bouncing ball and a hello screen, see [docs/examples.md](docs/examples.md).
-* LCD setup: the 40-row offset, display inversion off, rotation. The panel is a JD9853-family part,
-  but the init table is still the ST7789 candidate from bg02_byof, so the gamma is wrong.
+* LCD setup for the JD9853-family panel: init and gamma, the 40-row offset, display inversion,
+  rotation.
 * Both buttons working on the two board batches tested.
 * I2C and UART on the back pads, see [docs/io.md](docs/io.md).
 * USB serial. With a cable on D+ and D-, the badge shows up as a serial port while it runs.
@@ -35,8 +35,9 @@ which is where the Bluetooth update path comes from.
 
 ## What has been tested
 
-The results below come from a development build whose LCD init table is not published
-(it was taken from the stock firmware). The patch in this repo builds, but has not been run on a badge.
+The patch in this repo has been run on one 2026-11 unit: update over Bluetooth, then the colour
+test on screen. The other results below come from a development build that used a different LCD
+init table (taken from the stock firmware, not published).
 
 | | |
 | --- | --- |

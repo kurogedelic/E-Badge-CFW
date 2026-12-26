@@ -17,6 +17,7 @@ those files; their own terms apply to them.
 | bg02_byof (`sdk-changes.patch`, overlay) | github.com/espresso3389/bg02_byof | own parts: not stated; contains Electronic Cats work |
 | jl-uboot-tool (BR35 fork; `patches/jl-uboot-tool-macos.patch` applies to it) | github.com/HeikkiRadu/jl-uboot-tool | MIT |
 | jieli-ble-badge-research (UFW tools, qix_ble, OEM area table) | github.com/ElectronicCats/jieli-ble-badge-research | MIT |
+| LCD power and gamma values in the patch, from the JD9853 driver in Waveshare's ESP32 examples (`esp_lcd_jd9853.c`, (c) Espressif Systems) | Apache-2.0 | included, with the notice in the source comment |
 | Stock BG02 firmware, device dumps | none | not redistributed |
 | Data taken from the stock firmware (LCD init table, touch controller firmware) | none | not redistributed |
 
